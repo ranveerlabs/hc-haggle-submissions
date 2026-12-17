@@ -1,8 +1,6 @@
 import torch
-import torch.nn.functional as F
 from torch import nn
-
-from dataset import get_data
+from torch.nn import functional as F
 
 class TransformerEncoder(nn.Module):
 
@@ -18,30 +16,74 @@ class TransformerEncoder(nn.Module):
     def forward(self,x):
         x=x.float()
         x=self.projection(x)
-        self.attn_mask=abs(torch.arange(x.shape[0]).unsqueeze(1)-torch.arange(x.shape[0]).unsqueeze(0))>self.attn_radius
-        x=self.encoder(x, mask=self.attn_mask)
+        positions = torch.arange(x.shape[0], device=x.device)
+        attn_mask = (positions[:, None] - positions[None, :]).abs() > self.attn_radius
+        x=self.encoder(x, mask=attn_mask)
         cls_out=self.cls_head(x)
         rgr_out=self.rgr_head(x)
         return cls_out,rgr_out
 
-    def train
 
-def new_dataset():
-    dataset=[]
-    videos=get_data()
+def total_duration(intervals, duration):
+    total = covered_until = 0.0
+    for start, end in sorted(intervals):
+        end = min(end, duration)
+        total += max(0.0, end - max(start, covered_until))
+        covered_until = max(covered_until, end)
+    return total
 
-    for i in range(len(videos)):
-        count=0
-        cls_tensor=torch.zeros(videos[i][0].shape[0],1)
-        rgr_tensor=torch.zeros(videos[i][0].shape[0],2)
-        try:
-            for segment in videos[i][1]:
-                count+=1
-                cls_tensor[i,0]=max(0,min(i+1,videos[i][1].tolist()[1])-max(i,videos[i][1].tolist()[0]))
-                rgr_tensor[i,0]=i-segment[0]
-                rgr_tensor[i,1]=segment[1]-i
-        except (IndexError,TypeError):
-            pass
-        dataset.append((videos[i][0],cls_tensor,rgr_tensor,torch.zeros(count,2)))
-    return dataset
-    
+
+def f1(tp, fp, fn):
+    denominator = 2 * tp + fp + fn
+    return 2 * tp / denominator if denominator else 0.0
+
+
+if __name__ == '__main__':
+    from dataset import get_data
+
+    model = TransformerEncoder()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003)
+    videos = get_data(include_duration=True)
+    unfocused = sum(total_duration(segments.tolist(), duration) for _, segments, duration in videos)
+    focused = sum(duration for _, _, duration in videos) - unfocused
+    pos_weight = torch.tensor(focused / unfocused if focused and unfocused else 1.0)
+
+    tp = fp = fn = 0.0
+    for i, (x, segments, duration) in enumerate(videos):
+        actual = segments.tolist()
+        if len(x) == 0:
+            fn += total_duration(actual, duration)
+            continue
+
+        frames = torch.arange(len(x))
+        cls = torch.zeros(len(x))
+        rgr = torch.zeros(len(x), 2)
+        for start, end in segments:
+            overlap = torch.minimum(frames + 1, end) - torch.maximum(frames, start)
+            mask = overlap > cls
+            cls[mask] = overlap[mask]
+            center = frames[mask] + 0.5
+            rgr[mask, 0] = center - start
+            rgr[mask, 1] = end - center
+
+        optimizer.zero_grad()
+        cls_pred, rgr_pred = model(x)
+        cls_loss = F.binary_cross_entropy_with_logits(cls_pred.squeeze(-1), cls, pos_weight=pos_weight)
+        rgr_loss = cls_loss.new_zeros(())
+        positive = cls > 0
+        if positive.any():
+            rgr_loss = F.smooth_l1_loss(rgr_pred[positive], rgr[positive])
+        loss = cls_loss + rgr_loss
+        loss.backward()
+        optimizer.step()
+        predicted = [[j, j + 1] for j in torch.where(cls_pred[:, 0] >= 0)[0].tolist()]
+        predicted_time = total_duration(predicted, duration)
+        actual_time = total_duration(actual, duration)
+        union = total_duration(predicted + actual, duration)
+        tp += predicted_time + actual_time - union
+        fp += union - actual_time
+        fn += union - predicted_time
+        print(f'video {i}: loss={loss.item():.4f} cls={cls_loss.item():.4f} '
+              f'rgr={rgr_loss.item():.4f} running F1={f1(tp, fp, fn):.4f}')
+
+    torch.save(model.state_dict(), 'model.pt')
