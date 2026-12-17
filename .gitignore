@@ -9,3 +9,10 @@ wheels/
 # Virtual environments
 .venv
 *.pt
+train/
+test/
+train.json
+*.npz
+*.mp4
+*.webm
+predictions.csv
