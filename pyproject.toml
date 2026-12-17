@@ -1,7 +1,7 @@
 [project]
 name = "haggle"
 version = "0.1.0"
-description = "Add your description here"
+description = 'Predict unfocused intervals in coding timelapses from CLIP embeddings'
 requires-python = ">=3.13"
 dependencies = [
     "av>=19.1.0",
