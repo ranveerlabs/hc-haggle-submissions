@@ -1,10 +1,11 @@
 import csv
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import torch
 
-from model import Detector
+from model import Detector, detect, features
 
 
 def intervals(mask, duration):
@@ -18,10 +19,12 @@ def intervals(mask, duration):
 def main():
     torch.set_num_threads(1)
     root = Path(__file__).parent
-    state = torch.load(root / 'detector.pt', map_location='cpu', weights_only=True)
+    checkpoint = torch.load(root / 'detector.pt', map_location='cpu', weights_only=True)
+    state = checkpoint['model']
     model = Detector(len(state['mean']))
     model.load_state_dict(state)
     model.eval()
+    trees = lgb.Booster(model_str=checkpoint['trees'])
 
     with (
         (root / 'test/videos.csv').open(newline='') as videos,
@@ -35,9 +38,9 @@ def main():
             x = torch.from_numpy(embeddings[video]).float()
             if not len(x):
                 continue
-            mask = model.predict(x)
+            mask = detect(model, trees, features(x))
             duration = float(row.get('duration') or len(x))
-            for start, end in intervals(mask.numpy(), duration):
+            for start, end in intervals(mask, duration):
                 writer.writerow([video, start, end])
 
 

@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -27,7 +28,6 @@ class Detector(nn.Module):
         super().__init__()
         self.register_buffer('mean', torch.zeros(width))
         self.register_buffer('scale', torch.ones(width))
-        self.register_buffer('threshold', torch.tensor(0.5))
         self.projection = nn.Sequential(
             nn.Linear(width, 64), nn.LayerNorm(64), nn.GELU(), nn.Dropout(0.25)
         )
@@ -42,6 +42,13 @@ class Detector(nn.Module):
         h = h + self.temporal(h.transpose(-1, -2)).transpose(-1, -2)
         return self.head(h).squeeze(-1)
 
-    def predict(self, x):
-        z = ((features(x) - self.mean) / self.scale).clamp(-6, 6)
-        return self(z, torch.ones(len(x))).sigmoid() >= self.threshold
+    def normalize(self, x):
+        return ((x - self.mean) / self.scale).clamp(-6, 6)
+
+
+@torch.inference_mode()
+def detect(model, trees, x):
+    visual = model(model.normalize(x), torch.ones(len(x))).sigmoid().numpy()
+    motion = trees.predict(x[:, 1024:].contiguous().numpy(), num_threads=1)
+    score = (visual + 2 * motion) / 3
+    return np.convolve(np.pad(score, 1, mode='edge'), np.ones(3) / 3, mode='valid') >= 0.35

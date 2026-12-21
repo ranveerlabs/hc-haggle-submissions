@@ -8,10 +8,8 @@ def get_data():
     folder = Path('train') if Path('train/train.json').exists() else Path('.')
     rows = json.loads((folder / 'train.json').read_text())
     people = sorted({row['person'] for row in rows})
-    people = np.random.default_rng(42).permutation(people)
-    fifth = (len(people) + 4) // 5
-    train, validation, held_out = np.split(people, [3 * fifth, 4 * fifth])
-    fold = {person: i for i, group in enumerate((train, validation, held_out)) for person in group}
+    groups = np.array_split(np.random.default_rng(42).permutation(people), 5)
+    fold = {person: i for i, group in enumerate(groups) for person in group}
 
     with np.load(folder / 'embeddings.npz') as embeddings:
         for row in rows:

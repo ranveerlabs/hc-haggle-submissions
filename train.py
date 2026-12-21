@@ -1,33 +1,48 @@
+import sys
+
+import lightgbm as lgb
+import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from dataset import get_data
-from model import Detector, features
+from model import Detector, detect, features
 
 
 def prepare():
-    folds = [[], [], []]
+    groups = [[] for _ in range(5)]
     for group, x, labels, actual in get_data():
         z = features(torch.from_numpy(x).float()) if len(x) else None
-        folds[group].append((z, torch.from_numpy(labels), actual))
-    return folds
+        groups[group].append((z, torch.from_numpy(labels), actual))
+    return groups
 
 
-def batches(videos, model):
-    clips, labels = [], []
-    for x, y, _ in videos:
-        if x is not None:
-            clips.extend(((x - model.mean) / model.scale).clamp(-6, 6).split(32))
-            labels.extend(y.split(32))
-    return pad_sequence(clips, batch_first=True), pad_sequence(labels, batch_first=True)
+def fit(videos):
+    torch.manual_seed(42)
+    xs, ys = zip(*[(x, y) for x, y, _ in videos if x is not None])
+    values = torch.cat(xs)
+    model = Detector(values.shape[1])
+    std, mean = torch.std_mean(values, dim=0)
+    model.mean.copy_(mean)
+    model.scale.copy_(std.clamp_min(1e-6))
+    model.scale[1024:] /= 2
 
+    width, overlap = torch.cat(ys).unbind(1)
+    data = lgb.Dataset(values[:, 1024:].contiguous().numpy(),
+                       label=(overlap / width).numpy(), weight=width.contiguous().numpy())
+    del values
+    trees = lgb.train(dict(objective='cross_entropy', learning_rate=0.08, num_leaves=15,
+                           min_data_in_leaf=65, feature_fraction=0.75, lambda_l2=4,
+                           num_threads=1, verbosity=-1), data, num_boost_round=40)
 
-def train_epoch(model, optimizer, x, labels):
-    model.train()
-    total = 0
+    clips = [clip for x in xs for clip in model.normalize(x).split(32)]
+    labels = [clip for y in ys for clip in y.split(32)]
+    x = pad_sequence(clips, batch_first=True)
+    y = pad_sequence(labels, batch_first=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0015)
     for i in torch.randperm(len(x)).split(96):
-        width, overlap = labels[i].unbind(-1)
+        width, overlap = y[i].unbind(-1)
         logits = model(x[i], width > 0)
         targets = overlap / width.clamp_min(1e-6)
         loss = F.binary_cross_entropy_with_logits(
@@ -36,56 +51,42 @@ def train_epoch(model, optimizer, x, labels):
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
-        total += loss.item() * len(i)
-    return total / len(x)
+    return model.eval(), trees
 
 
-@torch.inference_mode()
-def evaluate(model, videos, tune):
-    model.eval()
-    scores, labels = [], []
-    actual = sum(t for _, _, t in videos)
-    for x, y, _ in videos:
+def evaluate(model, trees, videos):
+    found = predicted = actual = 0.
+    for x, labels, seconds in videos:
+        actual += seconds
         if x is not None:
-            z = ((x - model.mean) / model.scale).clamp(-6, 6)
-            scores.append(model(z, y[:, 0] > 0).sigmoid())
-            labels.append(y)
-    scores = torch.cat(scores)
-    width, overlap = torch.cat(labels).double().unbind(1)
-    if tune:
-        order = scores.argsort(descending=True)
-        f1 = 2 * overlap[order].cumsum(0) / (actual + width[order].cumsum(0))
-        model.threshold.copy_(scores[order[f1.argmax()]])
-    flagged = scores >= model.threshold
-    found = overlap[flagged].sum().item()
-    predicted = width[flagged].sum().item()
-    return 2 * found / (actual + predicted) if actual + predicted else 1.
+            flagged = detect(model, trees, x)
+            width, overlap = labels[flagged].double().sum(0).tolist()
+            found += overlap
+            predicted += width
+    return np.array([found, predicted - found, actual - found])
+
+
+def report(name, totals):
+    tp, fp, fn = totals
+    denominator = 2 * tp + fp + fn
+    f1 = 2 * tp / denominator if denominator else 1.
+    print(f'{name} F1={f1:.4f}  TP={tp:.1f}s  FP={fp:.1f}s  FN={fn:.1f}s', flush=True)
 
 
 if __name__ == '__main__':
-    torch.manual_seed(42)
     torch.set_num_threads(1)
-    train, validation, held_out = prepare()
-    values = torch.cat([x for x, _, _ in train if x is not None])
-    model = Detector(values.shape[1])
-    std, mean = torch.std_mean(values, dim=0)
-    del values
-    model.mean.copy_(mean)
-    model.scale.copy_(std.clamp_min(1e-6))
-    model.scale[1024:] /= 2
-    x, labels = batches(train, model)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0015)
-    epochs = 6
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
-    best = -1
-    for epoch in range(epochs):
-        loss = train_epoch(model, optimizer, x, labels)
-        schedule.step()
-        score = evaluate(model, validation, True)
-        if score > best:
-            best = score
-            torch.save(model.state_dict(), 'detector.pt')
-        print(f'Epoch {epoch + 1} loss={loss:.4f} validation F1={score:.4f} threshold={model.threshold:.3f}', flush=True)
-
-    model.load_state_dict(torch.load('detector.pt', weights_only=True))
-    print(f'Final held-out F1={evaluate(model, held_out, False):.4f}')
+    groups = prepare()
+    held_out = groups.pop()
+    if '--cv' in sys.argv:
+        totals = np.zeros(3)
+        for i, validation in enumerate(groups):
+            train = [v for j, group in enumerate(groups) if j != i for v in group]
+            model, trees = fit(train)
+            result = evaluate(model, trees, validation)
+            report(f'Fold {i + 1}', result)
+            totals += result
+        report('Combined', totals)
+    else:
+        model, trees = fit([v for group in groups for v in group])
+        torch.save({'model': model.state_dict(), 'trees': trees.model_to_string()}, 'detector.pt')
+        report('Final held-out', evaluate(model, trees, held_out))
