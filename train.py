@@ -79,13 +79,16 @@ if __name__ == '__main__':
     held_out = groups.pop()
     if '--cv' in sys.argv:
         totals = np.zeros(3)
+        checkpoints = []
         for i, validation in enumerate(groups):
             train = [v for j, group in enumerate(groups) if j != i for v in group]
             model, trees = fit(train)
+            checkpoints.append({'model': model.state_dict(), 'trees': trees.model_to_string()})
             result = evaluate(model, trees, validation)
             report(f'Fold {i + 1}', result)
             totals += result
         report('Combined', totals)
+        torch.save(checkpoints, 'folds.pt')
     else:
         model, trees = fit([v for group in groups for v in group])
         torch.save({'model': model.state_dict(), 'trees': trees.model_to_string()}, 'detector.pt')
