@@ -10,6 +10,8 @@ wheels/
 .venv
 *.pt
 !detector.pt
+!folds.pt
+videos/
 train/
 test/
 train.json
